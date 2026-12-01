@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "多浏览器书签免登录自动备份",
+  "version": "1.4.0",
+  "description": "免登录账号，跨浏览器自动备份书签、保留历史快照并每日清理 30 天前旧快照",
+  "permissions": [
+    "bookmarks",
+    "downloads",
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "书签自动备份"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "bookmark-autobackup@local.dev",
+      "strict_min_version": "115.0"
+    }
+  }
+}

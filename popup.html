@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    body {
+      width: 290px;
+      margin: 0;
+      padding: 14px;
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+      color: #222;
+    }
+    h3 {
+      margin: 0 0 10px;
+      font-size: 15px;
+    }
+    .card {
+      background: #f4f6f9;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 12px;
+      line-height: 1.7;
+    }
+    .alert {
+      background: #fff4e5;
+      color: #8a4b08;
+      border: 1px solid #ffd599;
+      border-radius: 6px;
+      padding: 8px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      display: none;
+    }
+    button {
+      display: block;
+      box-sizing: border-box;
+      width: 100%;
+      padding: 8px 10px;
+      border: none;
+      border-radius: 6px;
+      background: #1a73e8;
+      color: #fff;
+      font-size: 13px;
+      line-height: 1.4;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #1557b0;
+    }
+    button:disabled {
+      background: #9bbcf0;
+      cursor: not-allowed;
+    }
+    .ghost {
+      background: transparent;
+      color: #8a4b08;
+      border: 1px solid #ffd599;
+      padding: 5px 8px;
+      font-size: 11px;
+      display: none;
+    }
+    .ghost:hover {
+      background: #fff4e5;
+    }
+    .ghost:disabled {
+      background: transparent;
+      color: #b08968;
+    }
+    .field {
+      margin-bottom: 8px;
+    }
+    label {
+      display: block;
+      font-size: 11px;
+      color: #5f6368;
+      margin-bottom: 4px;
+    }
+    input[type="text"] {
+      display: block;
+      box-sizing: border-box;
+      width: 100%;
+      padding: 7px 8px;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      font-size: 12px;
+      font-family: inherit;
+      color: #222;
+    }
+    input[type="text"]:focus {
+      outline: none;
+      border-color: #1a73e8;
+    }
+    .msg {
+      display: none;
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      font-size: 11px;
+      line-height: 1.5;
+      word-break: break-word;
+    }
+    .msg.ok {
+      display: block;
+      color: #137333;
+      background: #e6f4ea;
+    }
+    .msg.err {
+      display: block;
+      color: #c5221f;
+      background: #fce8e6;
+    }
+    .input-row {
+      display: flex;
+      gap: 6px;
+      align-items: stretch;
+    }
+    .input-row input {
+      flex: 1;
+    }
+    .browse-btn {
+      display: inline-block;
+      box-sizing: border-box;
+      width: auto;
+      white-space: nowrap;
+      padding: 7px 12px;
+      background: #f0f0f0;
+      color: #333;
+      font-size: 12px;
+      border: 1px solid #d0d7de;
+      cursor: pointer;
+      line-height: 1.4;
+    }
+    .browse-btn:hover {
+      background: #e0e0e0;
+    }
+    .hint {
+      margin-top: 8px;
+      font-size: 11px;
+      color: #666;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <h3>书签自动备份</h3>
+  <div id="alertBox" class="alert"></div>
+  <button id="clearBtn" class="ghost" type="button">忽略此告警</button>
+  <div class="card">
+    <div>当前浏览器：<span id="browserTag">-</span></div>
+    <div>书签总数：<span id="bookmarkCount">-</span></div>
+    <div>上次备份：<span id="lastBackupTime">尚未备份</span></div>
+    <div>最近清理检查：<span id="lastCleanupTime">尚未执行</span></div>
+    <div>本次移除过期数：<span id="lastDeletedCount">0 个</span></div>
+    <div>备份目录：<span id="folderShow">-</span></div>
+  </div>
+  <button id="manualBtn" type="button">立即备份一次</button>
+
+  <div class="card">
+    <div class="field">
+      <label for="folderInput">备份目录（相对浏览器下载目录）</label>
+      <div class="input-row">
+        <input id="folderInput" type="text" spellcheck="false" placeholder="BookmarkBackups" />
+        <button id="browseBtn" class="browse-btn" type="button">浏览…</button>
+      </div>
+    </div>
+    <input type="file" id="dirPicker" webkitdirectory style="display:none" />
+    <button id="saveBtn" type="button">保存目录设置</button>
+    <div id="folderMsg" class="msg"></div>
+    <div class="hint">点「浏览」选择子目录，或手动输入嵌套路径如 备份/书签。不能含 ..、盘符或绝对路径。改目录后旧快照仍留在原处，30 天后不再自动清理。</div>
+  </div>
+
+  <div class="hint">每个目录保留 latest 与 30 天内 history 快照</div>
+  <script src="popup.js"></script>
+</body>
+</html>
