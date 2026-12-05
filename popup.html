@@ -67,6 +67,19 @@
       background: transparent;
       color: #b08968;
     }
+    .secondary {
+      background: #f0f0f0;
+      color: #333;
+      border: 1px solid #d0d7de;
+      margin-top: 6px;
+    }
+    .secondary:hover {
+      background: #e0e0e0;
+    }
+    .secondary:disabled {
+      background: #f0f0f0;
+      color: #aaa;
+    }
     .field {
       margin-bottom: 8px;
     }
@@ -110,24 +123,30 @@
       color: #c5221f;
       background: #fce8e6;
     }
-    .hint {
-      margin-top: 8px;
+    .dir-box {
+      background: #e8f0fe;
+      border: 1px solid #c2d7f7;
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+    }
+    .dir-label {
       font-size: 11px;
-      color: #666;
+      color: #5f6368;
+      margin-bottom: 3px;
+    }
+    .dir-path {
+      font-size: 13px;
+      font-weight: 600;
+      color: #1a56b0;
       line-height: 1.45;
+      word-break: break-all;
     }
-    .secondary {
-      background: #f0f0f0;
-      color: #333;
-      border: 1px solid #d0d7de;
-      margin-top: 6px;
-    }
-    .secondary:hover {
-      background: #e0e0e0;
-    }
-    .secondary:disabled {
-      background: #f0f0f0;
-      color: #aaa;
+    .dir-sub {
+      margin-top: 4px;
+      font-size: 11px;
+      color: #5f6368;
+      word-break: break-all;
     }
   </style>
 </head>
@@ -135,33 +154,32 @@
   <h3>书签自动备份</h3>
   <div id="alertBox" class="alert"></div>
   <button id="clearBtn" class="ghost" type="button">忽略此告警</button>
-  <div class="card">
-    <div>当前浏览器：<span id="browserTag">-</span></div>
-    <div>书签总数：<span id="bookmarkCount">-</span></div>
-    <div>上次备份：<span id="lastBackupTime">尚未备份</span></div>
-    <div>最近清理检查：<span id="lastCleanupTime">尚未执行</span></div>
-    <div>本次移除过期数：<span id="lastDeletedCount">0 个</span></div>
-    <div>备份目录：<span id="folderShow">-</span></div>
-    <div>上次写入：<span id="lastPathShow">-</span></div>
+
+  <div class="dir-box">
+    <div class="dir-label">备份目录</div>
+    <div id="folderShow" class="dir-path">-</div>
+    <div id="lastPathShow" class="dir-sub">-</div>
   </div>
+
   <button id="manualBtn" type="button">立即备份一次</button>
 
   <div class="card" style="margin-top:12px">
-    <div class="field">
-      <label>备份目录</label>
-      <button id="pickBtn" type="button">选择备份目录…</button>
-      <button id="resetDirBtn" class="secondary" type="button">取消目录绑定</button>
-      <div class="hint">选定后每次备份直接写入该目录，不会再弹任何窗口。</div>
-    </div>
-    <div class="field" style="margin-top:10px">
-      <label for="folderInput">未绑定目录时的子目录（相对下载目录）</label>
-      <input id="folderInput" type="text" spellcheck="false" placeholder="BookmarkBackups" />
-    </div>
-    <button id="saveBtn" class="secondary" type="button">保存子目录设置</button>
-    <div id="folderMsg" class="msg"></div>
+    <div>当前浏览器：<span id="browserTag">-</span></div>
+    <div>书签总数：<span id="bookmarkCount">-</span></div>
+    <div>上次备份：<span id="lastBackupTime">尚未备份</span></div>
+    <div>本次移除过期数：<span id="lastDeletedCount">0 个</span></div>
   </div>
 
-  <div class="hint">每个目录保留 latest 与 30 天内 history 快照</div>
+  <div class="card">
+    <button id="pickBtn" type="button">选择备份目录…</button>
+    <button id="resetDirBtn" class="secondary" type="button">取消目录绑定</button>
+    <div class="field" style="margin-top:10px">
+      <label for="folderInput">子目录</label>
+      <input id="folderInput" type="text" spellcheck="false" placeholder="BookmarkBackups" />
+    </div>
+    <button id="saveBtn" class="secondary" type="button">保存</button>
+    <div id="folderMsg" class="msg"></div>
+  </div>
   <script src="popup.js"></script>
 </body>
 </html>

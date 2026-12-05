@@ -891,7 +891,7 @@ console.log('\n[20] 目录绑定后 FS 直写：备份不经过 downloads、不�
   const h = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1), dirHandle: makeDirHandle('MyBackups') });
   h.dom['doc:DOMContentLoaded']();
   await sleep(120);
-  ok('popup 绑定后展示已选目录', h.nodes.get('folderShow').textContent.includes('已选目录'), h.nodes.get('folderShow').textContent);
+  ok('popup 绑定后展示绑定目录名', h.nodes.get('folderShow').textContent === 'MyBackups', h.nodes.get('folderShow').textContent);
 
   const h2 = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1) });
   h2.dom['doc:DOMContentLoaded']();
@@ -913,7 +913,7 @@ console.log('\n[21] 清理历史版本遗留的下载记录 + 真实写入位置
   ok('清理只擦记录不动磁盘文件', r.downloadLog.every((d) => d.removedFromDisk !== true));
 
   // 上次写入位置展示真实落点
-  ok('status 记录 FS 真实落点', st.lastBackupPath === '已选目录「MyBackups」/bookmarks_chrome_latest.html', st.lastBackupPath);
+  ok('status 记录 FS 相对落点', st.lastBackupPath === 'bookmarks_chrome_latest.html', st.lastBackupPath);
   ok('status 标记 mode=fs', st.backupMode === 'fs');
 
   // 未绑定目录时展示下载目录路径
@@ -934,7 +934,7 @@ console.log('\n[21] 清理历史版本遗留的下载记录 + 真实写入位置
   const h = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1), dirHandle: makeDirHandle('MyBackups') });
   h.dom['doc:DOMContentLoaded']();
   await sleep(120);
-  ok('popup 渲染上次写入位置', h.nodes.get('lastPathShow').textContent.includes('MyBackups') || h.nodes.get('lastPathShow').textContent === '-', h.nodes.get('lastPathShow').textContent);
+  ok('popup 渲染上次写入位置', h.nodes.get('lastPathShow').textContent.includes('MyBackups') || h.nodes.get('lastPathShow').textContent === '', h.nodes.get('lastPathShow').textContent);
 }
 console.log('\n===== 结果: PASS=' + pass + '  FAIL=' + fail + ' =====');
 process.exit(fail === 0 ? 0 : 1);

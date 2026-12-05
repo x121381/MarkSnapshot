@@ -572,10 +572,9 @@ async function performBackup(triggerSource = 'auto') {
   const nowStr = new Date().toLocaleString();
   const lastCleanupTime = deletedHistoryCount > 0 ? nowStr : (prevState.lastCleanupTime || nowStr);
 
-  const dirHandle = await getWritableDirHandle();
-  // 给用户看真实落点：FS 模式显示「已选目录名/文件名」，下载模式显示「下载目录/相对路径」
+  // 给用户看真实落点：目录已在上方单独展示，这里只留相对路径避免重复
   const displayPath = latestResult.mode === 'fs'
-    ? '已选目录「' + (dirHandle ? dirHandle.name : '?') + '」/' + latestResult.path
+    ? latestResult.path
     : '下载目录/' + latestResult.path;
 
   const nextStatus = {

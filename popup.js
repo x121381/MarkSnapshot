@@ -87,26 +87,38 @@ function showMsg(text, ok) {
   el.className = 'msg ' + (ok ? 'ok' : 'err');
 }
 
+function setText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
 function renderStatus(data = {}) {
-  document.getElementById('browserTag').textContent = data.browserTag || '未知';
-  document.getElementById('bookmarkCount').textContent =
-    typeof data.bookmarkCount === 'number' ? data.bookmarkCount + ' 条' : '-';
-  document.getElementById('lastBackupTime').textContent = data.lastBackupTime || '尚未备份';
-  document.getElementById('lastCleanupTime').textContent = data.lastCleanupTime || '尚未执行';
+  setText('browserTag', data.browserTag || '未知');
+  setText('bookmarkCount', typeof data.bookmarkCount === 'number' ? data.bookmarkCount + ' 条' : '-');
+  setText('lastBackupTime', data.lastBackupTime || '尚未备份');
 
   const deleted =
     typeof data.lastDeletedHistoryCount === 'number' ? data.lastDeletedHistoryCount : 0;
-  document.getElementById('lastDeletedCount').textContent = deleted + ' 个';
+  setText('lastDeletedCount', deleted + ' 个');
 
   const isFs = data.backupMode === 'fs';
   const folder = data.backupFolder || DEFAULT_BACKUP_FOLDER;
   const target = isFs
-    ? '已选目录「' + (data.backupDirName || '未命名') + '」/'
+    ? (data.backupDirName || '已绑定目录')
     : '下载目录/' + folder + '/';
-  document.getElementById('folderShow').textContent = target;
+  setText('folderShow', target);
 
   // 上次实际写入位置：让用户一眼确认文件到底落哪了
-  document.getElementById('lastPathShow').textContent = data.lastBackupPath || '-';
+  const lastPath = document.getElementById('lastPathShow');
+  if (lastPath) {
+    if (data.lastBackupPath) {
+      lastPath.textContent = '上次写入：' + data.lastBackupPath;
+      lastPath.style.display = 'block';
+    } else {
+      lastPath.textContent = '';
+      lastPath.style.display = 'none';
+    }
+  }
 
   const input = document.getElementById('folderInput');
   if (input && document.activeElement !== input) {
