@@ -158,16 +158,19 @@
 
   <div class="card">
     <div class="field">
-      <label for="folderInput">备份目录（相对浏览器下载目录）</label>
+      <label for="folderInput">备份目录（相对下载目录，或绝对路径）</label>
       <div class="input-row">
-        <input id="folderInput" type="text" spellcheck="false" placeholder="BookmarkBackups" />
-        <button id="browseBtn" class="browse-btn" type="button">浏览…</button>
+        <input id="folderInput" type="text" spellcheck="false" placeholder="BookmarkBackups 或 D:/MyBackups" />
+      </div>
+      <div class="input-row" style="margin-top:6px">
+        <button id="pickBtn" class="browse-btn" type="button">选绝对目录…</button>
+        <button id="browseBtn" class="browse-btn" type="button">选下载目录子项…</button>
       </div>
     </div>
     <input type="file" id="dirPicker" webkitdirectory style="display:none" />
     <button id="saveBtn" type="button">保存目录设置</button>
     <div id="folderMsg" class="msg"></div>
-    <div class="hint">点「浏览」选择子目录，或手动输入嵌套路径如 备份/书签。不能含 ..、盘符或绝对路径。改目录后旧快照仍留在原处，30 天后不再自动清理。</div>
+    <div class="hint">「选绝对目录」可挑任意盘/目录（推荐）；「选下载目录子项」只挑下载目录下的子目录；也可直接手输路径，绝对路径形如 D:/MyBackups。不能含 ..、"."、控制字符或 Windows 非法字符。</div>
   </div>
 
   <div class="hint">每个目录保留 latest 与 30 天内 history 快照</div>

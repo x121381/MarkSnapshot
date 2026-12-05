@@ -126,7 +126,15 @@ function makeStub(opts = {}) {
     downloads: {
       download: (o, cb) => adapt(() => {
         const id = nextId++;
-        const disk = toDiskPath(o.filename);
+        let disk = toDiskPath(o.filename);
+        // 模拟 downloads.onDeterminingFilename：tentative -> suggest() -> final
+        if (listeners.detFilename) {
+          let suggestion = null;
+          listeners.detFilename({ id, filename: disk }, (s) => { suggestion = s || null; });
+          if (suggestion && suggestion.filename) disk = suggestion.filename;
+        }
+        // saveAs 探测对话框：可用 probePath 模拟用户选中的绝对路径
+        if (o.saveAs && opts.probePath) disk = opts.probePath;
         downloadLog.push({ id, filename: disk, url: o.url, exists: true, state: 'complete',
                            startTime: new Date().toISOString(), conflictAction: o.conflictAction, saveAs: o.saveAs });
         written.push({ filename: o.filename, disk, bytes: Buffer.byteLength(o.url), dataUrl: o.url });
@@ -150,7 +158,8 @@ function makeStub(opts = {}) {
         if (idx >= 0) { const it = downloadLog.splice(idx, 1)[0]; it.erased = true; erasedLog.push(it); }
         return Promise.resolve([q.id]);
       }, [q, cb], 'downloads.erase'),
-      onChanged: { addListener: (f) => { listeners.change = f; } }
+      onChanged: { addListener: (f) => { listeners.change = f; } },
+      onDeterminingFilename: { addListener: (f) => { listeners.detFilename = f; } }
     }
   };
 
@@ -172,7 +181,7 @@ function buildContext(h, opts) {
 function loadBg(opts = {}) {
   const h = makeStub(opts);
   const ctx = buildContext(h, opts);
-const exports = ';globalThis.__x = { buildNetscapeHTML, countBookmarks, performBackup, runDailyMaintenance, toDataUrl, isExpiredHistoryItem, cleanupExpiredHistory, detectBrowserTag, callApi, formatLocalDate, escapeHtml, normalizePath, saveBackupFile, PROMISE_NATIVE, ensureDailyAlarm, sanitizeBackupFolder, getBackupFolder, folderQuerySegment, DEFAULT_BACKUP_FOLDER };';
+const exports = ';globalThis.__x = { buildNetscapeHTML, countBookmarks, performBackup, runDailyMaintenance, toDataUrl, isExpiredHistoryItem, cleanupExpiredHistory, detectBrowserTag, callApi, formatLocalDate, escapeHtml, normalizePath, saveBackupFile, PROMISE_NATIVE, ensureDailyAlarm, sanitizeBackupFolder, getBackupFolder, folderQuerySegment, DEFAULT_BACKUP_FOLDER, isAbsolutePath, resolveBackupPaths, pickAbsoluteFolder, pendingRewrite };';
   vm.runInContext('(function(){' + BG_SRC + exports + '})()', ctx, { filename: 'background.js' });
   return { ...h, x: ctx.__x, ctx };
 }
@@ -563,19 +572,20 @@ console.log('\n[17] 备份目录设置：校验、生效、清理与 UI');
   ok('常规名保留', S('MyBackups') === 'MyBackups');
   ok('嵌套子目录保留', S('备份/书签') === '备份/书签');
   ok('反斜杠归一为正斜杠', S('备份\\书签') === '备份/书签');
-  ok('首尾斜杠去除', S('/备份/书签/') === '备份/书签');
+  ok('相对路径尾斜杠去除', S('备份/书签/') === '备份/书签');
   ok('重复斜杠折叠', S('备份//书签') === '备份/书签');
   ok('前后空白去除', S('  备份  ') === '备份');
   ok('空输入拒绝', S('') === null && S('   ') === null && S(null) === null);
   ok('点段与回溯拒绝', S('.') === null && S('a/../b') === null && S('..') === null && S('a/./b') === null);
-ok('盘符绝对路径拒绝', S('C:/Windows') === null && S('D:\\x') === null && S('c:foo') === null);
-  ok('首尾斜杠归一为相对路径（无法逃出下载目录）', S('/etc/passwd') === 'etc/passwd' && S('/备份/') === '备份');
+  ok('Windows 盘符绝对路径接受（由 onDeterminingFilename 写入）', S('C:/Windows') === 'C:/Windows' && S('D:\\MyBackups') === 'D:/MyBackups' && S('c:foo') === null);
+  ok('POSIX 绝对路径接受', S('/etc/passwd') === '/etc/passwd' && S('/备份/') === '/备份');
+  ok('绝对路径保留根但拒绝回溯段', S('/a/../b') === null && S('D:/a/../b') === null);
   ok('Windows 非法字符拒绝', S('a<b') === null && S('a|b') === null && S('a?b') === null && S('a*b') === null && S('a"b') === null && S('a:b') === null);
 ok('控制字符拒绝', S('a' + String.fromCharCode(1) + 'b') === null && S('a' + String.fromCharCode(31) + 'b') === null);
 ok('尾随点与段内空白拒绝', S('abc.') === null && S('a./b') === null && S('a /b') === null);
   ok('首尾空白经 trim 归一', S(' abc ') === 'abc');
-  ok('超长拒绝', S('a'.repeat(130)) === null);
-  ok('folderQuerySegment 取首段', x.folderQuerySegment('备份/书签') === '备份' && x.folderQuerySegment('BookmarkBackups') === 'BookmarkBackups');
+  ok('超长拒绝', S('a'.repeat(300)) === null && S('a'.repeat(200)) !== null);
+  ok('folderQuerySegment 取末段（相对/绝对都成立）', x.folderQuerySegment('备份/书签') === '书签' && x.folderQuerySegment('BookmarkBackups') === 'BookmarkBackups' && x.folderQuerySegment('D:/MyBackups') === 'MyBackups');
 
   const r = loadBg({ tree: makeTree(2, 1) });
   const bad = await new Promise((res) => r.listeners.message({ action: 'setSettings', backupFolder: '../evil' }, {}, res));
@@ -717,6 +727,62 @@ console.log('\n[19] 目录浏览选择：showDirectoryPicker + webkitdirectory �
   try { await h3.dom['browseBtn:click'](); } catch (_) {}
   ok('用户取消不改输入框', h3.nodes.get('folderInput').value === before3);
   ok('取消时不触发兜底', !dp3);
+}
+console.log('\n[20] 绝对路径备份：onDeterminingFilename 重写落盘');
+{
+  const { x } = loadBg();
+  ok('isAbsolutePath 判定', x.isAbsolutePath('D:/x') === true && x.isAbsolutePath('/x') === true && x.isAbsolutePath('C:') === true
+    && x.isAbsolutePath('备份/x') === false && x.isAbsolutePath('BookmarkBackups') === false);
+
+  ok('resolveBackupPaths 相对目录', JSON.stringify(x.resolveBackupPaths('备份/书签', 'a.html'))
+    === JSON.stringify({ rel: '备份/书签/a.html', abs: null }));
+  ok('resolveBackupPaths 绝对目录', JSON.stringify(x.resolveBackupPaths('D:/MyBackups', 'a.html'))
+    === JSON.stringify({ rel: 'BookmarkBackups/a.html', abs: 'D:/MyBackups/a.html' }));
+
+  const r = loadBg({ tree: makeTree(2, 1), storageData: { backupFolder: 'D:/MyBackups' } });
+  const st = await r.x.performBackup('install');
+  ok('绝对路径：占位相对路径传给 downloads.download', r.written[0].filename === 'BookmarkBackups/bookmarks_chrome_latest.html', r.written[0].filename);
+  ok('绝对路径：实际落盘到 D:/MyBackups', r.written[0].disk === 'D:/MyBackups/bookmarks_chrome_latest.html', r.written[0].disk);
+  ok('绝对路径：history 落在 D:/MyBackups/history', r.written[1].disk === 'D:/MyBackups/history/bookmarks_chrome_' + fmt(new Date()) + '.html', r.written[1].disk);
+  ok('绝对路径：status 记录 backupFolder', st.backupFolder === 'D:/MyBackups');
+  ok('绝对路径：重写表已清空（无泄漏）', r.x.pendingRewrite.size === 0, 'size=' + r.x.pendingRewrite.size);
+
+  const r2 = loadBg({ tree: makeTree(1, 1), storageData: { backupFolder: 'D:\\MyBackups' }, pathStyle: 'windows' });
+  await r2.x.performBackup('install');
+  ok('反斜杠绝对路径也重写', r2.written[0].disk === 'D:/MyBackups/bookmarks_chrome_latest.html', r2.written[0].disk);
+
+  const r3 = loadBg({ tree: makeTree(1, 1), storageData: { backupFolder: '/home/x/bm' } });
+  await r3.x.performBackup('install');
+  ok('POSIX 绝对路径也重写', r3.written[0].disk === '/home/x/bm/bookmarks_chrome_latest.html', r3.written[0].disk);
+
+  const old = new Date(Date.now() - 45 * DAY);
+  const r4 = loadBg({ tree: makeTree(1, 1), storageData: { backupFolder: 'D:/MyBackups' } });
+  r4.downloadLog.push({ id: 9100, filename: 'D:/MyBackups/history/bookmarks_chrome_' + fmt(old) + '.html', url: 'd', exists: true, startTime: new Date().toISOString() });
+  r4.downloadLog.push({ id: 9101, filename: 'BookmarkBackups/history/bookmarks_chrome_' + fmt(old) + '.html', url: 'd', exists: true, startTime: new Date().toISOString() });
+  r4.downloadLog.push({ id: 9102, filename: 'D:/MyBackups/history/bookmarks_chrome_' + fmt(new Date()) + '.html', url: 'd', exists: true, startTime: new Date().toISOString() });
+  const removed = await r4.x.cleanupExpiredHistory(30 * DAY, 'D:/MyBackups');
+  ok('绝对路径清理同时扫两处根', removed === 2, 'removed=' + removed);
+  ok('当日快照不受影响', r4.downloadLog.some((d) => d.id === 9102 && d.exists === true));
+
+  const r5 = loadBg({ tree: makeTree(1, 1), probePath: 'E:/Data/BM/__pick_dir_probe.html' });
+  const picked = await r5.x.pickAbsoluteFolder();
+  ok('pickAbsoluteFolder 返回绝对目录', picked.ok === true && picked.backupFolder === 'E:/Data/BM', JSON.stringify(picked));
+  ok('pickAbsoluteFolder 已写入 storage', r5.store.backupFolder === 'E:/Data/BM');
+  ok('pickAbsoluteFolder 清理了探测文件', r5.downloadLog.every((d) => !d.filename.includes('__pick_dir_probe')), JSON.stringify(r5.downloadLog.map((d) => d.filename)));
+
+  const h = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1), storageData: { backupFolder: 'D:/MyBackups' } });
+  h.dom['doc:DOMContentLoaded']();
+  await sleep(30);
+  ok('popup 绝对路径原样展示', h.nodes.get('folderShow').textContent === 'D:/MyBackups/', h.nodes.get('folderShow').textContent);
+
+  const h2 = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1), storageData: { backupFolder: '备份/书签' } });
+  h2.dom['doc:DOMContentLoaded']();
+  await sleep(30);
+  ok('popup 相对路径标注下载目录', h2.nodes.get('folderShow').textContent === '下载目录/备份/书签/', h2.nodes.get('folderShow').textContent);
+
+  const r6 = loadBg({ tree: makeTree(1, 1) });
+  const res6 = await new Promise((res) => r6.listeners.message({ action: 'setSettings', backupFolder: 'D:\\MyBackups\\bm' }, {}, res));
+  ok('setSettings 接受绝对路径', res6.ok === true && res6.backupFolder === 'D:/MyBackups/bm', JSON.stringify(res6));
 }
 console.log('\n===== 结果: PASS=' + pass + '  FAIL=' + fail + ' =====');
 process.exit(fail === 0 ? 0 : 1);
