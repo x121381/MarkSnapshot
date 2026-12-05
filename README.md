@@ -21,7 +21,7 @@ MarkSnapshot/
 ├── popup.html                 状态面板 + 目录绑定 UI
 ├── popup.js                   状态渲染 + 手动备份 + 目录选择
 └── selftest/
-    └── run-selftest.mjs       离线自检 (223 项)
+    └── run-selftest.mjs       离线自检 (232 项)
 ```
 
 ## 安装
@@ -76,7 +76,7 @@ MarkSnapshot/
 node selftest/run-selftest.mjs
 ```
 
-223 项测试覆盖：备份双写、误删隔离、30 天清理、跨浏览器 API 适配、目录校验、FS 直写无弹窗、目录绑定持久化、popup DOM 行为、manifest 双变体字段互斥、下载记录生命周期。
+232 项测试覆盖：备份双写、误删隔离、30 天清理、跨浏览器 API 适配、目录校验、FS 直写无弹窗、目录绑定持久化、popup DOM 行为、manifest 双变体字段互斥、下载记录生命周期。
 
 ## 技术要点
 
@@ -90,3 +90,4 @@ node selftest/run-selftest.mjs
 ## License
 
 MIT
+- **下载记录与实际落点**：v1.6 起改用 FS 直写后不再产生下载记录；历史版本用 `downloads.download` 留下的 `bookmarks_*.html` 记录会自动擦除（只擦记录，不动磁盘文件），避免 `chrome://downloads` 里显示默认下载目录造成误解。弹窗状态栏「上次写入」显示真实落点。

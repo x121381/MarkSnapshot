@@ -501,6 +501,33 @@ async function runDailyMaintenance() {
   });
 }
 
+// 清掉历史版本遗留的备份下载记录。
+// v1.4/v1.5 用 downloads.download 写备份，记录会一直躺在 chrome://downloads 里
+// 显示默认下载目录，看着像「备份跑到默认地址去了」。v1.6 起改用 FS 直写，
+// 不再产生下载记录；这里把旧记录一并擦掉（只擦记录，不动磁盘上的文件）。
+async function purgeStaleDownloadRecords() {
+  if (!api.downloads || !api.downloads.search || !api.downloads.erase) return 0;
+
+  let items = [];
+  try {
+    items = await callApi(api.downloads.search.bind(api.downloads), { query: ['bookmarks_'] });
+  } catch (_) {
+    return 0;
+  }
+
+  let purged = 0;
+  for (const item of items || []) {
+    const name = normalizePath(item.filename);
+    const base = name.slice(name.lastIndexOf('/') + 1);
+    if (!/^bookmarks_.+\.html$/.test(base)) continue;
+    try {
+      await callApi(api.downloads.erase.bind(api.downloads), { id: item.id });
+      purged += 1;
+    } catch (_) {}
+  }
+  return purged;
+}
+
 async function performBackup(triggerSource = 'auto') {
   const tree = await callApi(api.bookmarks.getTree.bind(api.bookmarks));
   const currentCount = countBookmarks(tree);
@@ -536,11 +563,21 @@ async function performBackup(triggerSource = 'auto') {
   const latestResult = await saveBackupFile(htmlContent, latestRel, false);
   await saveBackupFile(htmlContent, dailyRel, true);
 
+  // FS 直写模式下，历史版本遗留的下载记录会误导用户以为写到了默认目录，这里清掉
+  if (latestResult.mode === 'fs') {
+    await purgeStaleDownloadRecords();
+  }
+
   const deletedHistoryCount = await cleanupExpiredHistory(RETENTION_MS, folder);
   const nowStr = new Date().toLocaleString();
   const lastCleanupTime = deletedHistoryCount > 0 ? nowStr : (prevState.lastCleanupTime || nowStr);
 
   const dirHandle = await getWritableDirHandle();
+  // 给用户看真实落点：FS 模式显示「已选目录名/文件名」，下载模式显示「下载目录/相对路径」
+  const displayPath = latestResult.mode === 'fs'
+    ? '已选目录「' + (dirHandle ? dirHandle.name : '?') + '」/' + latestResult.path
+    : '下载目录/' + latestResult.path;
+
   const nextStatus = {
     lastBackupTime: nowStr,
     bookmarkCount: currentCount,
@@ -551,7 +588,7 @@ async function performBackup(triggerSource = 'auto') {
     lastDeletedHistoryCount: deletedHistoryCount,
     backupFolder: folder,
     backupMode: latestResult.mode,
-    lastBackupPath: latestResult.path
+    lastBackupPath: displayPath
   };
 
   await callApi(api.storage.local.set.bind(api.storage.local), nextStatus);

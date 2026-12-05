@@ -284,7 +284,7 @@ function buildContext(h, opts) {
 function loadBg(opts = {}) {
   const h = makeStub(opts);
   const ctx = buildContext(h, opts);
-const exports = ';globalThis.__x = { buildNetscapeHTML, countBookmarks, performBackup, runDailyMaintenance, toDataUrl, isExpiredHistoryItem, cleanupExpiredHistory, detectBrowserTag, callApi, formatLocalDate, escapeHtml, normalizePath, saveBackupFile, saveViaDownloads, PROMISE_NATIVE, ensureDailyAlarm, sanitizeBackupFolder, getBackupFolder, folderQuerySegment, DEFAULT_BACKUP_FOLDER, fsWriteFile, fsCleanupExpired, isExpiredHistoryName, getWritableDirHandle, collectStatus };';
+const exports = ';globalThis.__x = { buildNetscapeHTML, countBookmarks, performBackup, runDailyMaintenance, toDataUrl, isExpiredHistoryItem, cleanupExpiredHistory, detectBrowserTag, callApi, formatLocalDate, escapeHtml, normalizePath, saveBackupFile, saveViaDownloads, PROMISE_NATIVE, ensureDailyAlarm, sanitizeBackupFolder, getBackupFolder, folderQuerySegment, DEFAULT_BACKUP_FOLDER, fsWriteFile, fsCleanupExpired, isExpiredHistoryName, getWritableDirHandle, collectStatus, purgeStaleDownloadRecords };';
   vm.runInContext('(function(){' + BG_SRC + exports + '})()', ctx, { filename: 'background.js' });
   return { ...h, x: ctx.__x, ctx };
 }
@@ -897,6 +897,44 @@ console.log('\n[20] 目录绑定后 FS 直写：备份不经过 downloads、不�
   h2.dom['doc:DOMContentLoaded']();
   await sleep(120);
   ok('popup 未绑定展示下载目录', h2.nodes.get('folderShow').textContent.startsWith('下载目录/'), h2.nodes.get('folderShow').textContent);
+}
+console.log('\n[21] 清理历史版本遗留的下载记录 + 真实写入位置展示');
+{
+  // 旧版本用 downloads.download 留下的备份记录，FS 模式下应被擦除
+  const dir = makeDirHandle('MyBackups');
+  const r = loadBg({ tree: makeTree(2, 1), dirHandle: dir });
+  r.downloadLog.push({ id: 8001, filename: 'C:\\Users\\u\\Downloads\\BookmarkBackups\\bookmarks_chrome_latest.html', url: 'd', exists: true, startTime: new Date().toISOString() });
+  r.downloadLog.push({ id: 8002, filename: 'C:\\Users\\u\\Downloads\\BookmarkBackups\\history\\bookmarks_chrome_2026-01-01.html', url: 'd', exists: true, startTime: new Date().toISOString() });
+  r.downloadLog.push({ id: 8003, filename: 'C:\\Users\\u\\Downloads\\other\\report.pdf', url: 'd', exists: true, startTime: new Date().toISOString() });
+
+  const st = await r.x.performBackup('install');
+  ok('FS 模式下旧备份下载记录已清空', !r.downloadLog.some((d) => /bookmarks_.+\.html$/.test(d.filename)), JSON.stringify(r.downloadLog.map((d) => d.filename)));
+  ok('无关下载记录不受影响', r.downloadLog.some((d) => d.id === 8003));
+  ok('清理只擦记录不动磁盘文件', r.downloadLog.every((d) => d.removedFromDisk !== true));
+
+  // 上次写入位置展示真实落点
+  ok('status 记录 FS 真实落点', st.lastBackupPath === '已选目录「MyBackups」/bookmarks_chrome_latest.html', st.lastBackupPath);
+  ok('status 标记 mode=fs', st.backupMode === 'fs');
+
+  // 未绑定目录时展示下载目录路径
+  const r2 = loadBg({ tree: makeTree(1, 1) });
+  const st2 = await r2.x.performBackup('install');
+  ok('未绑定时展示下载目录落点', st2.lastBackupPath === '下载目录/BookmarkBackups/bookmarks_chrome_latest.html', st2.lastBackupPath);
+
+  // purgeStaleDownloadRecords 单元
+  const r3 = loadBg({ tree: makeTree(1, 1) });
+  r3.downloadLog.push({ id: 8100, filename: 'X:/a/bookmarks_chrome_latest.html', url: 'd', exists: true });
+  r3.downloadLog.push({ id: 8101, filename: 'X:/a/bookmarks_edge_2026-01-01.html', url: 'd', exists: true });
+  r3.downloadLog.push({ id: 8102, filename: 'X:/a/keep.txt', url: 'd', exists: true });
+  const purged = await r3.x.purgeStaleDownloadRecords();
+  ok('purge 只擦 bookmarks_*.html', purged === 2, 'purged=' + purged);
+  ok('purge 保留其他文件记录', r3.downloadLog.some((d) => d.id === 8102));
+
+  // popup 展示上次写入位置
+  const h = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1), dirHandle: makeDirHandle('MyBackups') });
+  h.dom['doc:DOMContentLoaded']();
+  await sleep(120);
+  ok('popup 渲染上次写入位置', h.nodes.get('lastPathShow').textContent.includes('MyBackups') || h.nodes.get('lastPathShow').textContent === '-', h.nodes.get('lastPathShow').textContent);
 }
 console.log('\n===== 结果: PASS=' + pass + '  FAIL=' + fail + ' =====');
 process.exit(fail === 0 ? 0 : 1);

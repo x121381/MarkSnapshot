@@ -105,6 +105,9 @@ function renderStatus(data = {}) {
     : '下载目录/' + folder + '/';
   document.getElementById('folderShow').textContent = target;
 
+  // 上次实际写入位置：让用户一眼确认文件到底落哪了
+  document.getElementById('lastPathShow').textContent = data.lastBackupPath || '-';
+
   const input = document.getElementById('folderInput');
   if (input && document.activeElement !== input) {
     if (data.backupFolder !== undefined || !input.value) {
