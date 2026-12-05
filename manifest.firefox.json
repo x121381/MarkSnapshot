@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "多浏览器书签免登录自动备份",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "免登录账号，跨浏览器自动备份书签、保留历史快照并每日清理 30 天前旧快照",
   "permissions": [
     "bookmarks",

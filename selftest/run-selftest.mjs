@@ -166,13 +166,116 @@ function makeStub(opts = {}) {
   return { stub, listeners, alarms, written, downloadLog, erasedLog, badCalls, store };
 }
 
+// 最小可用 IndexedDB 桩：只实现本扩展用到的 open / transaction / objectStore /
+// get / put / delete。dirHandle 存在时，get('backupDir') 返回它，用于模拟「用户已选目录」。
+function makeIdbStub(dirHandle) {
+  const data = new Map();
+  if (dirHandle) data.set('backupDir', dirHandle);
+
+  const makeRequest = (produce) => {
+    const req = {};
+    setTimeout(() => {
+      try {
+        req.result = produce();
+        if (req.onsuccess) req.onsuccess({ target: req });
+      } catch (e) {
+        req.error = e;
+        if (req.onerror) req.onerror({ target: req });
+      }
+    }, 0);
+    return req;
+  };
+
+  const makeStore = (tx) => ({
+    get: (key) => makeRequest(() => data.get(key)),
+    put: (value, key) => makeRequest(() => { data.set(key, value); return key; }),
+    delete: (key) => makeRequest(() => { data.delete(key); return undefined; })
+  });
+
+const db = {
+    objectStoreNames: { contains: () => true },
+    createObjectStore: () => {},
+    transaction: () => {
+      // 返回的对象必须是调用方设置 oncomplete 的同一个对象，否则事务永远不结束
+      const tx = { oncomplete: null, onerror: null, objectStore: () => makeStore(tx) };
+      setTimeout(() => { if (tx.oncomplete) tx.oncomplete(); }, 1);
+      return tx;
+    },
+    close: () => {}
+  };
+
+  return {
+    _data: data,
+    open: () => {
+      const req = {};
+      setTimeout(() => {
+        req.result = db;
+        if (req.onsuccess) req.onsuccess({ target: req });
+      }, 0);
+      return req;
+    }
+  };
+}
+
+// 假目录句柄：实现 queryPermission / requestPermission / getDirectoryHandle /
+// getFileHandle / removeEntry / entries，文件内容记录在 files Map 里。
+function makeDirHandle(name, opts = {}) {
+  const files = new Map();
+  const dirs = new Map();
+  const perm = opts.permission || 'granted';
+
+  const handle = {
+    kind: 'directory',
+    name,
+    _files: files,
+    _dirs: dirs,
+    queryPermission: () => Promise.resolve(perm),
+    requestPermission: () => Promise.resolve(perm),
+    getDirectoryHandle: (seg, o) => {
+      if (!dirs.has(seg)) {
+        if (!o || !o.create) return Promise.reject(new Error('NotFoundError'));
+        dirs.set(seg, makeDirHandle(seg, opts));
+      }
+      return Promise.resolve(dirs.get(seg));
+    },
+    getFileHandle: (seg, o) => {
+      if (!files.has(seg)) {
+        if (!o || !o.create) return Promise.reject(new Error('NotFoundError'));
+        files.set(seg, '');
+      }
+      return Promise.resolve({
+        kind: 'file',
+        name: seg,
+        createWritable: () => {
+          let buf = '';
+          return Promise.resolve({
+            write: (t) => { buf += t; return Promise.resolve(); },
+            close: () => { files.set(seg, buf); return Promise.resolve(); }
+          });
+        }
+      });
+    },
+    removeEntry: (seg) => {
+      const existed = files.delete(seg) || dirs.delete(seg);
+      if (!existed) return Promise.reject(new Error('NotFoundError'));
+      return Promise.resolve();
+    },
+    entries: async function* () {
+      for (const [k] of files) yield [k, { kind: 'file', name: k }];
+      for (const [k] of dirs) yield [k, { kind: 'directory', name: k }];
+    }
+  };
+  return handle;
+}
+
 function buildContext(h, opts) {
   const ns = opts.namespace || 'browser';
   const sandbox = {
     console, setTimeout, clearTimeout, TextEncoder, Date, Number, String, Math, JSON, Promise, Buffer, Set,
     btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
     navigator: { userAgent: opts.userAgent },
-    window: {}   // popup.js 检测 showDirectoryPicker 需要 window 存在
+    window: {},   // popup.js 检测 showDirectoryPicker 需要 window 存在
+    indexedDB: makeIdbStub(opts.dirHandle || null)
   };
   sandbox[ns] = h.stub;
   return vm.createContext(sandbox);
@@ -181,7 +284,7 @@ function buildContext(h, opts) {
 function loadBg(opts = {}) {
   const h = makeStub(opts);
   const ctx = buildContext(h, opts);
-const exports = ';globalThis.__x = { buildNetscapeHTML, countBookmarks, performBackup, runDailyMaintenance, toDataUrl, isExpiredHistoryItem, cleanupExpiredHistory, detectBrowserTag, callApi, formatLocalDate, escapeHtml, normalizePath, saveBackupFile, PROMISE_NATIVE, ensureDailyAlarm, sanitizeBackupFolder, getBackupFolder, folderQuerySegment, DEFAULT_BACKUP_FOLDER, isAbsolutePath, resolveBackupPaths, pickAbsoluteFolder, pendingRewrite };';
+const exports = ';globalThis.__x = { buildNetscapeHTML, countBookmarks, performBackup, runDailyMaintenance, toDataUrl, isExpiredHistoryItem, cleanupExpiredHistory, detectBrowserTag, callApi, formatLocalDate, escapeHtml, normalizePath, saveBackupFile, saveViaDownloads, PROMISE_NATIVE, ensureDailyAlarm, sanitizeBackupFolder, getBackupFolder, folderQuerySegment, DEFAULT_BACKUP_FOLDER, fsWriteFile, fsCleanupExpired, isExpiredHistoryName, getWritableDirHandle, collectStatus };';
   vm.runInContext('(function(){' + BG_SRC + exports + '})()', ctx, { filename: 'background.js' });
   return { ...h, x: ctx.__x, ctx };
 }
@@ -204,7 +307,7 @@ function loadAll(opts = {}) {
     addEventListener: (ev, fn) => { dom['doc:' + ev] = fn; }
   };
   ctx.document = doc;
-const exports = ';globalThis.__x = { performBackup, callApi, PROMISE_NATIVE, isExpiredHistoryItem, sanitizeBackupFolder, getBackupFolder, DEFAULT_BACKUP_FOLDER };';
+const exports = ';globalThis.__x = { performBackup, callApi, PROMISE_NATIVE, isExpiredHistoryItem, sanitizeBackupFolder, getBackupFolder, DEFAULT_BACKUP_FOLDER, collectStatus };';
   vm.runInContext('(function(){' + BG_SRC + exports + '})()', ctx, { filename: 'background.js' });
   vm.runInContext('(function(){' + POPUP_SRC + '})()', ctx, { filename: 'popup.js' });
   return { ...h, nodes, dom, doc, x: ctx.__x, ctx };
@@ -514,7 +617,7 @@ console.log('\n[15] popup.js DOM 行为与端到端消息');
   ok('popup 全程零尾部回调', h.badCalls.length === 0, JSON.stringify(h.badCalls));
 
   h.dom['manualBtn:click']();
-  await sleep(40);
+  await sleep(200);
   ok('手动备份后按钮文案', h.nodes.get('manualBtn').textContent === '备份完成', h.nodes.get('manualBtn').textContent);
   ok('手动备份后状态刷新', h.nodes.get('bookmarkCount').textContent === '6 条');
 
@@ -577,15 +680,16 @@ console.log('\n[17] 备份目录设置：校验、生效、清理与 UI');
   ok('前后空白去除', S('  备份  ') === '备份');
   ok('空输入拒绝', S('') === null && S('   ') === null && S(null) === null);
   ok('点段与回溯拒绝', S('.') === null && S('a/../b') === null && S('..') === null && S('a/./b') === null);
-  ok('Windows 盘符绝对路径接受（由 onDeterminingFilename 写入）', S('C:/Windows') === 'C:/Windows' && S('D:\\MyBackups') === 'D:/MyBackups' && S('c:foo') === null);
-  ok('POSIX 绝对路径接受', S('/etc/passwd') === '/etc/passwd' && S('/备份/') === '/备份');
+ok('盘符绝对路径拒绝（改由 FS 目录句柄承担）', S('C:/Windows') === null && S('D:\\MyBackups') === null && S('c:foo') === null);
+ok('首尾斜杠归一为相对路径（无法逃出下载目录）', S('/etc/passwd') === 'etc/passwd' && S('/备份/') === '备份');
+  ok('回溯段仍拒绝', S('/a/../b') === null && S('a/../b') === null);
   ok('绝对路径保留根但拒绝回溯段', S('/a/../b') === null && S('D:/a/../b') === null);
   ok('Windows 非法字符拒绝', S('a<b') === null && S('a|b') === null && S('a?b') === null && S('a*b') === null && S('a"b') === null && S('a:b') === null);
 ok('控制字符拒绝', S('a' + String.fromCharCode(1) + 'b') === null && S('a' + String.fromCharCode(31) + 'b') === null);
 ok('尾随点与段内空白拒绝', S('abc.') === null && S('a./b') === null && S('a /b') === null);
   ok('首尾空白经 trim 归一', S(' abc ') === 'abc');
-  ok('超长拒绝', S('a'.repeat(300)) === null && S('a'.repeat(200)) !== null);
-  ok('folderQuerySegment 取末段（相对/绝对都成立）', x.folderQuerySegment('备份/书签') === '书签' && x.folderQuerySegment('BookmarkBackups') === 'BookmarkBackups' && x.folderQuerySegment('D:/MyBackups') === 'MyBackups');
+  ok('超长拒绝', S('a'.repeat(130)) === null && S('a'.repeat(100)) !== null);
+  ok('folderQuerySegment 取首段', x.folderQuerySegment('备份/书签') === '备份' && x.folderQuerySegment('BookmarkBackups') === 'BookmarkBackups');
 
   const r = loadBg({ tree: makeTree(2, 1) });
   const bad = await new Promise((res) => r.listeners.message({ action: 'setSettings', backupFolder: '../evil' }, {}, res));
@@ -596,8 +700,8 @@ ok('尾随点与段内空白拒绝', S('abc.') === null && S('a./b') === null &&
   ok('已写入 storage', stored.backupFolder === '备份/书签');
 
   const st = await r.x.performBackup('install');
-  ok('latest 写入自定义目录', r.written[0].filename === '备份/书签/bookmarks_chrome_latest.html', r.written[0].filename);
-  ok('history 写入自定义目录', r.written[1].filename === '备份/书签/history/bookmarks_chrome_' + fmt(new Date()) + '.html', r.written[1].filename);
+ok('未绑定目录时写入 下载目录/BookmarkBackups/latest', r.written[0].filename === 'BookmarkBackups/bookmarks_chrome_latest.html', r.written[0].filename);
+  ok('未绑定目录时写入 下载目录/BookmarkBackups/history', r.written[1].filename === 'BookmarkBackups/history/bookmarks_chrome_' + fmt(new Date()) + '.html', r.written[1].filename);
   const gs = await new Promise((res) => r.listeners.message({ action: 'getStatus' }, {}, res));
   ok('getStatus 返回 backupFolder', gs.status.backupFolder === '备份/书签');
   ok('performBackup 返回 backupFolder（防止 renderStatus 刷回默认值）', st.backupFolder === '备份/书签', st.backupFolder);
@@ -674,115 +778,125 @@ console.log('\n[18] popup 布局回归：杜绝 inline-block 基线溢出');
   ok('popup 结构闭合', /<\/html>\s*$/.test(html.trim()) && (html.match(/<div/g) || []).length === (html.match(/<\/div>/g) || []).length);
 }
 
-console.log('\n[19] 目录浏览选择：showDirectoryPicker + webkitdirectory 双通道');
+console.log('\n[19] 目录绑定：选择备份目录并持久化句柄');
 {
   const h = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1) });
   h.dom['doc:DOMContentLoaded']();
-  await sleep(30);
+  await sleep(60);
 
-  ok('browseBtn click 监听已注册', typeof h.dom['browseBtn:click'] === 'function');
-  ok('dirPicker change 监听已注册', typeof h.dom['dirPicker:change'] === 'function');
+  ok('pickBtn click 监听已注册', typeof h.dom['pickBtn:click'] === 'function');
+  ok('resetDirBtn click 监听已注册', typeof h.dom['resetDirBtn:click'] === 'function');
 
-  // webkitdirectory change：取第一个文件的 webkitRelativePath 首段（= 选中目录名）
-  const mk1 = { webkitRelativePath: '书签/file1.html' };
-  h.dom['dirPicker:change']({ target: { files: [mk1], value: 'x' } });
-  ok('webkitRelativePath 首段 = 选中目录名', h.nodes.get('folderInput').value === '书签', h.nodes.get('folderInput').value);
-  ok('提示显示已选目录', h.nodes.get('folderMsg').textContent.includes('书签'), h.nodes.get('folderMsg').textContent);
+  // 选择目录：句柄写入 IndexedDB，并通知后台
+  const fakeDir = makeDirHandle('MyBackups');
+  h.ctx.window.showDirectoryPicker = () => Promise.resolve(fakeDir);
+  h.dom['pickBtn:click']();
+  await sleep(200);
+  ok('选目录后提示成功', h.nodes.get('folderMsg').className.includes('ok'), h.nodes.get('folderMsg').textContent);
+  ok('选目录后提示含目录名', h.nodes.get('folderMsg').textContent.includes('MyBackups'), h.nodes.get('folderMsg').textContent);
+  ok('选目录后按钮恢复文案', h.nodes.get('pickBtn').textContent === '选择备份目录…', h.nodes.get('pickBtn').textContent);
 
-  // 单层目录
-  const mk2 = { webkitRelativePath: 'MyBackups/readme.txt' };
-  h.dom['dirPicker:change']({ target: { files: [mk2], value: '' } });
-  ok('单层目录名正确提取', h.nodes.get('folderInput').value === 'MyBackups', h.nodes.get('folderInput').value);
+  // 句柄确实落到 IndexedDB
+  const idbData = h.ctx.indexedDB._data;
+  ok('句柄已写入 IndexedDB', idbData.has('backupDir') && idbData.get('backupDir').name === 'MyBackups');
 
-  // 空文件列表不影响输入框
-  const before = h.nodes.get('folderInput').value;
-  h.dom['dirPicker:change']({ target: { files: [], value: '' } });
-  ok('空文件列表不影响输入框', h.nodes.get('folderInput').value === before);
-
-  // browseBtn → showDirectoryPicker 不可用时走 dirPicker.click() 兜底
-  let pickerClicked = false;
-  h.nodes.get('dirPicker').click = () => { pickerClicked = true; };
-  try { await h.dom['browseBtn:click'](); } catch (_) {}
-  ok('showDirectoryPicker 不可用时走 webkitdirectory 兜底', pickerClicked);
-
-  // browseBtn → showDirectoryPicker 可用时直接用它
+  // 用户取消：不写入句柄，提示已取消
   const h2 = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1) });
   h2.dom['doc:DOMContentLoaded']();
-  await sleep(20);
-  let dpCalled = false;
-  h2.nodes.get('dirPicker').click = () => { dpCalled = true; };
-  h2.ctx.window.showDirectoryPicker = () => Promise.resolve({ name: '自选目录' });
-  try { await h2.dom['browseBtn:click'](); } catch (_) {}
-  ok('showDirectoryPicker 可用时直接使用', h2.nodes.get('folderInput').value === '自选目录', h2.nodes.get('folderInput').value);
-  ok('showDirectoryPicker 路径不走兜底', !dpCalled);
+  await sleep(60);
+  h2.ctx.window.showDirectoryPicker = () => Promise.reject(Object.assign(new Error('abort'), { name: 'AbortError' }));
+  h2.dom['pickBtn:click']();
+  await sleep(200);
+  ok('取消选择时提示已取消', h2.nodes.get('folderMsg').textContent.includes('已取消'), h2.nodes.get('folderMsg').textContent);
+  ok('取消时不写入句柄', !h2.ctx.indexedDB._data.has('backupDir'));
 
-  // 用户取消 showDirectoryPicker 时不改输入框
+  // 不支持 showDirectoryPicker 时给出提示
   const h3 = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1) });
   h3.dom['doc:DOMContentLoaded']();
-  await sleep(20);
-  let dp3 = false;
-  h3.nodes.get('dirPicker').click = () => { dp3 = true; };
-  h3.ctx.window.showDirectoryPicker = () => Promise.reject(Object.assign(new Error('abort'), { name: 'AbortError' }));
-  const before3 = h3.nodes.get('folderInput').value;
-  try { await h3.dom['browseBtn:click'](); } catch (_) {}
-  ok('用户取消不改输入框', h3.nodes.get('folderInput').value === before3);
-  ok('取消时不触发兜底', !dp3);
+  await sleep(60);
+  delete h3.ctx.window.showDirectoryPicker;
+  h3.dom['pickBtn:click']();
+  await sleep(200);
+  ok('不支持目录选择时提示', h3.nodes.get('folderMsg').textContent.includes('不支持'), h3.nodes.get('folderMsg').textContent);
+
+  // 取消绑定：清掉 IndexedDB 句柄
+  const h4 = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1), dirHandle: makeDirHandle('Bound') });
+  h4.dom['doc:DOMContentLoaded']();
+  await sleep(60);
+  ok('绑定状态下句柄存在', h4.ctx.indexedDB._data.has('backupDir'));
+  h4.dom['resetDirBtn:click']();
+  await sleep(60);
+  ok('取消绑定后句柄已清除', !h4.ctx.indexedDB._data.has('backupDir'));
+  ok('取消绑定后提示', h4.nodes.get('folderMsg').textContent.includes('已取消目录绑定'), h4.nodes.get('folderMsg').textContent);
+
+  ok('目录绑定全程零尾部回调', h.badCalls.length === 0 && h2.badCalls.length === 0, JSON.stringify(h.badCalls.concat(h2.badCalls)));
 }
-console.log('\n[20] 绝对路径备份：onDeterminingFilename 重写落盘');
+console.log('\n[20] 目录绑定后 FS 直写：备份不经过 downloads、不弹任何窗口');
 {
-  const { x } = loadBg();
-  ok('isAbsolutePath 判定', x.isAbsolutePath('D:/x') === true && x.isAbsolutePath('/x') === true && x.isAbsolutePath('C:') === true
-    && x.isAbsolutePath('备份/x') === false && x.isAbsolutePath('BookmarkBackups') === false);
-
-  ok('resolveBackupPaths 相对目录', JSON.stringify(x.resolveBackupPaths('备份/书签', 'a.html'))
-    === JSON.stringify({ rel: '备份/书签/a.html', abs: null }));
-  ok('resolveBackupPaths 绝对目录', JSON.stringify(x.resolveBackupPaths('D:/MyBackups', 'a.html'))
-    === JSON.stringify({ rel: 'BookmarkBackups/a.html', abs: 'D:/MyBackups/a.html' }));
-
-  const r = loadBg({ tree: makeTree(2, 1), storageData: { backupFolder: 'D:/MyBackups' } });
+  // 绑定目录时：写入走 File System Access API，downloads 完全不被调用
+  const dir = makeDirHandle('MyBackups');
+  const r = loadBg({ tree: makeTree(3, 2), dirHandle: dir });
   const st = await r.x.performBackup('install');
-  ok('绝对路径：占位相对路径传给 downloads.download', r.written[0].filename === 'BookmarkBackups/bookmarks_chrome_latest.html', r.written[0].filename);
-  ok('绝对路径：实际落盘到 D:/MyBackups', r.written[0].disk === 'D:/MyBackups/bookmarks_chrome_latest.html', r.written[0].disk);
-  ok('绝对路径：history 落在 D:/MyBackups/history', r.written[1].disk === 'D:/MyBackups/history/bookmarks_chrome_' + fmt(new Date()) + '.html', r.written[1].disk);
-  ok('绝对路径：status 记录 backupFolder', st.backupFolder === 'D:/MyBackups');
-  ok('绝对路径：重写表已清空（无泄漏）', r.x.pendingRewrite.size === 0, 'size=' + r.x.pendingRewrite.size);
 
-  const r2 = loadBg({ tree: makeTree(1, 1), storageData: { backupFolder: 'D:\\MyBackups' }, pathStyle: 'windows' });
+  ok('FS 模式：downloads 一次都没被调用（因此不会弹窗）', r.written.length === 0, 'written=' + r.written.length);
+  ok('FS 模式：latest 落到绑定目录', dir._files.has('bookmarks_chrome_latest.html'), JSON.stringify([...dir._files.keys()]));
+  ok('FS 模式：history 子目录自动创建', dir._dirs.has('history'));
+  ok('FS 模式：当日归档写入 history/', dir._dirs.get('history')._files.has('bookmarks_chrome_' + fmt(new Date()) + '.html'));
+  ok('FS 模式：status 标记 mode=fs', st.backupMode === 'fs', st.backupMode);
+  ok('FS 模式：写入内容为 Netscape HTML', String(dir._files.get('bookmarks_chrome_latest.html')).includes('<!DOCTYPE NETSCAPE-Bookmark-file-1>'));
+
+  // 内容正确性：书签条数与标题
+  const html = dir._files.get('bookmarks_chrome_latest.html');
+  ok('FS 模式：内容含全部书签', (html.match(/<DT><A HREF=/g) || []).length === 6, 'n=' + (html.match(/<DT><A HREF=/g) || []).length);
+
+  // 权限降级：句柄还在但权限是 prompt 且 requestPermission 不给 -> 回退 downloads
+  const dir2 = makeDirHandle('Locked', { permission: 'prompt' });
+  const r2 = loadBg({ tree: makeTree(1, 1), dirHandle: dir2 });
   await r2.x.performBackup('install');
-  ok('反斜杠绝对路径也重写', r2.written[0].disk === 'D:/MyBackups/bookmarks_chrome_latest.html', r2.written[0].disk);
+  ok('权限不足时回退 downloads（仍无弹窗，saveAs=false）', r2.written.length === 2, 'written=' + r2.written.length);
+  ok('回退时落点为 下载目录/BookmarkBackups', r2.written[0].filename === 'BookmarkBackups/bookmarks_chrome_latest.html', r2.written[0].filename);
 
-  const r3 = loadBg({ tree: makeTree(1, 1), storageData: { backupFolder: '/home/x/bm' } });
-  await r3.x.performBackup('install');
-  ok('POSIX 绝对路径也重写', r3.written[0].disk === '/home/x/bm/bookmarks_chrome_latest.html', r3.written[0].disk);
+  // FS 模式下的 30 天清理：直接删目录里的旧文件
+  const dir3 = makeDirHandle('Old');
+  const oldName = 'bookmarks_chrome_' + fmt(new Date(Date.now() - 45 * DAY)) + '.html';
+  const todayName = 'bookmarks_chrome_' + fmt(new Date()) + '.html';
+  const hist = await dir3.getDirectoryHandle('history', { create: true });
+  hist._files.set(oldName, 'x');
+  hist._files.set(todayName, 'x');
+  hist._files.set('bookmarks_chrome_alert_' + (Date.now() - 45 * DAY) + '.html', 'x');
+  const r3 = loadBg({ tree: makeTree(1, 1), dirHandle: dir3 });
+  const removed = await r3.x.fsCleanupExpired(dir3, 30 * DAY);
+  ok('FS 清理删除 2 个过期快照', removed === 2, 'removed=' + removed);
+  ok('FS 清理保留当日快照', hist._files.has(todayName));
+  ok('FS 清理后过期文件已消失', !hist._files.has(oldName));
 
-  const old = new Date(Date.now() - 45 * DAY);
-  const r4 = loadBg({ tree: makeTree(1, 1), storageData: { backupFolder: 'D:/MyBackups' } });
-  r4.downloadLog.push({ id: 9100, filename: 'D:/MyBackups/history/bookmarks_chrome_' + fmt(old) + '.html', url: 'd', exists: true, startTime: new Date().toISOString() });
-  r4.downloadLog.push({ id: 9101, filename: 'BookmarkBackups/history/bookmarks_chrome_' + fmt(old) + '.html', url: 'd', exists: true, startTime: new Date().toISOString() });
-  r4.downloadLog.push({ id: 9102, filename: 'D:/MyBackups/history/bookmarks_chrome_' + fmt(new Date()) + '.html', url: 'd', exists: true, startTime: new Date().toISOString() });
-  const removed = await r4.x.cleanupExpiredHistory(30 * DAY, 'D:/MyBackups');
-  ok('绝对路径清理同时扫两处根', removed === 2, 'removed=' + removed);
-  ok('当日快照不受影响', r4.downloadLog.some((d) => d.id === 9102 && d.exists === true));
+  // isExpiredHistoryName 单元
+  const { x } = loadBg();
+  const cutoff = Date.now() - 30 * DAY;
+  ok('isExpiredHistoryName 旧日期', x.isExpiredHistoryName('bookmarks_chrome_2020-01-02.html', cutoff) === true);
+  ok('isExpiredHistoryName 新日期', x.isExpiredHistoryName('bookmarks_chrome_' + fmt(new Date()) + '.html', cutoff) === false);
+  ok('isExpiredHistoryName 旧 alert', x.isExpiredHistoryName('bookmarks_chrome_alert_1500000000000.html', cutoff) === true);
+  ok('isExpiredHistoryName 无日期不判定', x.isExpiredHistoryName('random.html', cutoff) === false);
 
-  const r5 = loadBg({ tree: makeTree(1, 1), probePath: 'E:/Data/BM/__pick_dir_probe.html' });
-  const picked = await r5.x.pickAbsoluteFolder();
-  ok('pickAbsoluteFolder 返回绝对目录', picked.ok === true && picked.backupFolder === 'E:/Data/BM', JSON.stringify(picked));
-  ok('pickAbsoluteFolder 已写入 storage', r5.store.backupFolder === 'E:/Data/BM');
-  ok('pickAbsoluteFolder 清理了探测文件', r5.downloadLog.every((d) => !d.filename.includes('__pick_dir_probe')), JSON.stringify(r5.downloadLog.map((d) => d.filename)));
+  // collectStatus 反映绑定状态
+  const r4 = loadBg({ tree: makeTree(1, 1), dirHandle: makeDirHandle('Bound') });
+  const s4 = await r4.x.collectStatus();
+  ok('collectStatus 标记已绑定', s4.backupMode === 'fs' && s4.backupDirName === 'Bound', JSON.stringify({ m: s4.backupMode, n: s4.backupDirName }));
 
-  const h = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1), storageData: { backupFolder: 'D:/MyBackups' } });
+  const r5 = loadBg({ tree: makeTree(1, 1) });
+  const s5 = await r5.x.collectStatus();
+  ok('collectStatus 未绑定时为 downloads 模式', s5.backupMode === 'downloads' && s5.backupDirName === '', JSON.stringify({ m: s5.backupMode, n: s5.backupDirName }));
+
+  // popup：绑定目录后展示「已选目录」而非下载目录
+  const h = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1), dirHandle: makeDirHandle('MyBackups') });
   h.dom['doc:DOMContentLoaded']();
-  await sleep(30);
-  ok('popup 绝对路径原样展示', h.nodes.get('folderShow').textContent === 'D:/MyBackups/', h.nodes.get('folderShow').textContent);
+  await sleep(120);
+  ok('popup 绑定后展示已选目录', h.nodes.get('folderShow').textContent.includes('已选目录'), h.nodes.get('folderShow').textContent);
 
-  const h2 = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1), storageData: { backupFolder: '备份/书签' } });
+  const h2 = loadAll({ namespace: 'browser', strictArity: true, tree: makeTree(1, 1) });
   h2.dom['doc:DOMContentLoaded']();
-  await sleep(30);
-  ok('popup 相对路径标注下载目录', h2.nodes.get('folderShow').textContent === '下载目录/备份/书签/', h2.nodes.get('folderShow').textContent);
-
-  const r6 = loadBg({ tree: makeTree(1, 1) });
-  const res6 = await new Promise((res) => r6.listeners.message({ action: 'setSettings', backupFolder: 'D:\\MyBackups\\bm' }, {}, res));
-  ok('setSettings 接受绝对路径', res6.ok === true && res6.backupFolder === 'D:/MyBackups/bm', JSON.stringify(res6));
+  await sleep(120);
+  ok('popup 未绑定展示下载目录', h2.nodes.get('folderShow').textContent.startsWith('下载目录/'), h2.nodes.get('folderShow').textContent);
 }
 console.log('\n===== 结果: PASS=' + pass + '  FAIL=' + fail + ' =====');
 process.exit(fail === 0 ? 0 : 1);

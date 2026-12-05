@@ -8,8 +8,7 @@
 - **双层备份**：`latest`（最新状态）+ `history/`（按日归档），防误删隔离快照
 - **误删检测**：书签骤降 >20% 且 >15 条时，额外生成 `alert_<timestamp>.html` 隔离快照
 - **每日维护**：`chrome.alarms` 周期 24h，无变动也清理 30 天前旧快照
-- **任意目录备份**：备份目录支持相对路径（写到下载目录下）与**绝对路径**（写到任意盘/目录）
-- **目录可选取**：「选绝对目录」用系统另存为对话框挑任意文件夹；「选下载目录子项」挑下载目录下的子目录；也可直接手输路径
+- **任意目录备份**：弹窗里选一次目录，之后每次备份直接写入该目录，**全程无任何弹窗**
 - **跨浏览器兼容**：封装 `browser`/`chrome` 与 Promise/callback 双调用形态
 
 ## 项目结构
@@ -19,10 +18,10 @@ MarkSnapshot/
 ├── manifest.json              Chromium 系 (service_worker)
 ├── manifest.firefox.json      Firefox (scripts + gecko id)
 ├── background.js              备份 / 隔离 / 清理主逻辑
-├── popup.html                 状态面板 + 目录设置 UI
-├── popup.js                   状态渲染 + 手动备份 + 目录浏览
+├── popup.html                 状态面板 + 目录绑定 UI
+├── popup.js                   状态渲染 + 手动备份 + 目录选择
 └── selftest/
-    └── run-selftest.mjs       离线自检 (218 项)
+    └── run-selftest.mjs       离线自检 (223 项)
 ```
 
 ## 安装
@@ -48,24 +47,28 @@ MarkSnapshot/
 
 | 操作 | 说明 |
 |---|---|
-| 点扩展图标 ->「立即备份一次」 | 手动触发备份 |
-| 「选绝对目录…」 | 用系统另存为对话框挑任意盘/目录（推荐） |
-| 「选下载目录子项…」 | 挑下载目录下的子目录 |
-| 直接手输路径 | 相对路径写到下载目录下，绝对路径形如 `D:/MyBackups` |
+| 「选择备份目录…」 | 挑任意盘/目录，绑定后备份直接写入，不再弹窗 |
+| 「取消目录绑定」 | 解除绑定，改回写下载目录 |
+| 「立即备份一次」 | 手动触发备份 |
+| 子目录输入框 | 未绑定目录时的落点：`下载目录/<子目录>/` |
 | 「忽略此告警」 | 手动关闭误删告警 |
 
-备份文件布局（`<目录>` 为所配置的备份目录）：
+## 两种落盘模式
+
+| 模式 | 触发条件 | 写入方式 | 弹窗 |
+|---|---|---|---|
+| **fs** | 已绑定目录（IndexedDB 存有句柄且权限为 granted） | File System Access API `createWritable()` 直写 | 无 |
+| **downloads** | 未绑定目录，或句柄权限失效 | `downloads.download({saveAs:false})` 写下载目录 | 无 |
+
+绑定目录后的文件布局：
 
 ```
-<目录>/
+<你选的目录>/
 ├── bookmarks_<browser>_latest.html          最新备份
 └── history/
     ├── bookmarks_<browser>_2026-12-01.html  按日归档
     └── bookmarks_<browser>_alert_<ms>.html  误删隔离快照
 ```
-
-配置为相对路径时，`<目录>` 在浏览器下载目录下（如 `下载目录/BookmarkBackups/`）；
-配置为绝对路径时直接写到该位置（如 `D:/MyBackups/`）。
 
 ## 自检
 
@@ -73,16 +76,16 @@ MarkSnapshot/
 node selftest/run-selftest.mjs
 ```
 
-218 项测试覆盖：备份双写、误删隔离、30 天清理、跨浏览器 API 适配、目录校验、绝对路径重写、popup DOM 行为、manifest 双变体字段互斥、下载记录生命周期。
+223 项测试覆盖：备份双写、误删隔离、30 天清理、跨浏览器 API 适配、目录校验、FS 直写无弹窗、目录绑定持久化、popup DOM 行为、manifest 双变体字段互斥、下载记录生命周期。
 
 ## 技术要点
 
-- **绝对路径写入**：`downloads.download` 的 `filename` 只接受下载目录下的相对路径；绝对路径先用相对路径占位，再由 `downloads.onDeterminingFilename` 重写为完整限定路径（Chrome 文档明确允许 suggest 一个 fully qualified path）。
+- **为什么不用 `downloads.onDeterminingFilename`**：把下载重写到下载目录之外时，Chrome 对**每一次**这样的下载都会弹保存确认，用户看到的就是「点备份却弹选择路径」。所以改走 File System Access API。
+- **目录句柄持久化**：`showDirectoryPicker` 返回的 `FileSystemDirectoryHandle` 可结构化克隆，直接存进 IndexedDB；弹窗与 service worker 同源共用。后续 `queryPermission({mode:'readwrite'})` 返回 `granted` 即可无手势直接写。
+- **权限降级回退**：句柄权限降为 `prompt` 且 service worker 无法重新申请时，自动回退到 downloads 模式（仍是 `saveAs:false`，不弹窗）。
 - **跨浏览器 API 适配**：Firefox `browser.*` 严格校验实参，不接受尾部回调；Chrome `chrome.*` 两者皆可。按宿主命名空间二选一。
 - **下载记录生命周期**：`latest` 写完即擦记录（不堆积下载列表），`history/` 必须保留记录（30 天后 `removeFile` 才有 id 可用）。
-- **目录名校验**：拒绝 `..`、"."、控制字符、Windows 非法字符、段尾点/空格；盘符冒号仅允许出现在绝对路径开头。
 - **MV3 manifest 双变体**：Chrome 121 之前拒绝 `background.scripts`，Firefox 从不支持 `background.service_worker`。
-- **目录选取的浏览器限制**：`showDirectoryPicker` / `webkitdirectory` 只暴露目录名、不给绝对路径；要写到下载目录之外，用「选绝对目录」（另存为对话框能拿到完整路径）或手输绝对路径。
 
 ## License
 

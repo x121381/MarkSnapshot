@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <style>
     body {
-      width: 290px;
+      width: 300px;
       margin: 0;
       padding: 14px;
       font-family: system-ui, -apple-system, sans-serif;
@@ -110,35 +110,24 @@
       color: #c5221f;
       background: #fce8e6;
     }
-    .input-row {
-      display: flex;
-      gap: 6px;
-      align-items: stretch;
-    }
-    .input-row input {
-      flex: 1;
-    }
-    .browse-btn {
-      display: inline-block;
-      box-sizing: border-box;
-      width: auto;
-      white-space: nowrap;
-      padding: 7px 12px;
-      background: #f0f0f0;
-      color: #333;
-      font-size: 12px;
-      border: 1px solid #d0d7de;
-      cursor: pointer;
-      line-height: 1.4;
-    }
-    .browse-btn:hover {
-      background: #e0e0e0;
-    }
     .hint {
       margin-top: 8px;
       font-size: 11px;
       color: #666;
       line-height: 1.45;
+    }
+    .secondary {
+      background: #f0f0f0;
+      color: #333;
+      border: 1px solid #d0d7de;
+      margin-top: 6px;
+    }
+    .secondary:hover {
+      background: #e0e0e0;
+    }
+    .secondary:disabled {
+      background: #f0f0f0;
+      color: #aaa;
     }
   </style>
 </head>
@@ -156,21 +145,19 @@
   </div>
   <button id="manualBtn" type="button">立即备份一次</button>
 
-  <div class="card">
+  <div class="card" style="margin-top:12px">
     <div class="field">
-      <label for="folderInput">备份目录（相对下载目录，或绝对路径）</label>
-      <div class="input-row">
-        <input id="folderInput" type="text" spellcheck="false" placeholder="BookmarkBackups 或 D:/MyBackups" />
-      </div>
-      <div class="input-row" style="margin-top:6px">
-        <button id="pickBtn" class="browse-btn" type="button">选绝对目录…</button>
-        <button id="browseBtn" class="browse-btn" type="button">选下载目录子项…</button>
-      </div>
+      <label>备份目录</label>
+      <button id="pickBtn" type="button">选择备份目录…</button>
+      <button id="resetDirBtn" class="secondary" type="button">取消目录绑定</button>
+      <div class="hint">选定后每次备份直接写入该目录，不会再弹任何窗口。</div>
     </div>
-    <input type="file" id="dirPicker" webkitdirectory style="display:none" />
-    <button id="saveBtn" type="button">保存目录设置</button>
+    <div class="field" style="margin-top:10px">
+      <label for="folderInput">未绑定目录时的子目录（相对下载目录）</label>
+      <input id="folderInput" type="text" spellcheck="false" placeholder="BookmarkBackups" />
+    </div>
+    <button id="saveBtn" class="secondary" type="button">保存子目录设置</button>
     <div id="folderMsg" class="msg"></div>
-    <div class="hint">「选绝对目录」可挑任意盘/目录（推荐）；「选下载目录子项」只挑下载目录下的子目录；也可直接手输路径，绝对路径形如 D:/MyBackups。不能含 ..、"."、控制字符或 Windows 非法字符。</div>
   </div>
 
   <div class="hint">每个目录保留 latest 与 30 天内 history 快照</div>

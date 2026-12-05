@@ -6,13 +6,16 @@ const DAILY_INTERVAL_MINUTES = 1440; // 每 24 小时执行一次维护
 const HISTORY_RETENTION_DAYS = 30;
 const RETENTION_MS = HISTORY_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
-// 备份根目录两种形态：
-//   相对路径（如 BookmarkBackups、备份/书签）-> 写到「浏览器下载目录」下
-//   绝对路径（如 D:/MyBackups、/home/x/bm） -> 直接写到该目录
-// downloads.download 的 filename 只接受下载目录下的相对路径，绝对路径会被拒绝；
-// 因此绝对路径一律先用相对路径占位，再由 downloads.onDeterminingFilename 重写为
-// 完整限定路径（Chrome 文档明确允许 suggest 一个 fully qualified path）。
+// 两种落盘模式：
+//   fs        —— 用户在弹窗里选过目录，句柄存在 IndexedDB，用 File System Access API
+//                直接写文件，不经过 downloads，因此全程无任何弹窗。
+//   downloads —— 未选目录时的默认模式，写「下载目录/<backupFolder>/」，同样无弹窗。
+// 绝不能用 downloads.onDeterminingFilename 把下载重写到下载目录之外：
+// Chrome 对这类下载每次都会弹保存确认，用户看到的就是「点备份却弹选择路径」。
 const DEFAULT_BACKUP_FOLDER = 'BookmarkBackups';
+const FS_DB = 'mark-snapshot-fs';
+const FS_STORE = 'handles';
+const FS_KEY = 'backupDir';
 
 // 跨浏览器 API 调用适配层。
 // Firefox 的 browser.* 是纯 Promise 形态，并按 schema 严格校验实参：多塞一个尾部
@@ -69,6 +72,132 @@ async function ensureDailyAlarm() {
   }
 }
 
+// ---- IndexedDB：存放用户选定的目录句柄 ----
+// FileSystemDirectoryHandle 可结构化克隆，能直接存进 IndexedDB；
+// 弹窗与 service worker 同源，共用这份存储。
+
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(FS_DB, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(FS_STORE)) {
+        req.result.createObjectStore(FS_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGet(key) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FS_STORE, 'readonly');
+    const r = tx.objectStore(FS_STORE).get(key);
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+
+async function idbSet(key, value) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FS_STORE, 'readwrite');
+    tx.objectStore(FS_STORE).put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbDel(key) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FS_STORE, 'readwrite');
+    tx.objectStore(FS_STORE).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+// 取出可写的目录句柄。权限已被用户授予时 queryPermission 直接返回 granted，
+// 无需任何用户手势；一旦降级为 prompt 就无法在 service worker 里重新申请，
+// 只能回退到下载目录模式。
+async function getWritableDirHandle() {
+  let handle = null;
+  try {
+    handle = await idbGet(FS_KEY);
+  } catch (_) {
+    return null;
+  }
+  if (!handle || typeof handle.queryPermission !== 'function') return null;
+
+  try {
+    let perm = await handle.queryPermission({ mode: 'readwrite' });
+    if (perm === 'granted') return handle;
+    perm = await handle.requestPermission({ mode: 'readwrite' });
+    if (perm === 'granted') return handle;
+  } catch (_) {}
+  return null;
+}
+
+// 在选定目录下按相对路径写文件，自动创建缺失的子目录。
+async function fsWriteFile(rootHandle, relPath, text) {
+  const parts = String(relPath).split('/').filter(Boolean);
+  const fileName = parts.pop();
+  if (!fileName) throw new Error('空文件名');
+  let dir = rootHandle;
+  for (const part of parts) {
+    dir = await dir.getDirectoryHandle(part, { create: true });
+  }
+  const fileHandle = await dir.getFileHandle(fileName, { create: true });
+  const writable = await fileHandle.createWritable();
+  await writable.write(text);
+  await writable.close();
+}
+
+function isExpiredHistoryName(name, cutoffMs) {
+  const base = String(name || '');
+  const dateMatch = base.match(/(\d{4}-\d{2}-\d{2})/);
+  if (dateMatch) {
+    const fileDateMs = new Date(`${dateMatch[1]}T00:00:00`).getTime();
+    if (!Number.isNaN(fileDateMs)) return fileDateMs < cutoffMs;
+  }
+  const stampMatch = base.match(/_alert_(\d{10,})\.html$/);
+  if (stampMatch) {
+    const stampMs = Number(stampMatch[1]);
+    if (!Number.isNaN(stampMs)) return stampMs < cutoffMs;
+  }
+  return false;
+}
+
+// 清理选定目录下的 history/ 过期快照。
+async function fsCleanupExpired(rootHandle, retentionMs) {
+  let historyDir;
+  try {
+    historyDir = await rootHandle.getDirectoryHandle('history', { create: false });
+  } catch (_) {
+    return 0;
+  }
+
+  const cutoffMs = Date.now() - retentionMs;
+  let removed = 0;
+  try {
+    for await (const [name, entry] of historyDir.entries()) {
+      if (!entry || entry.kind !== 'file') continue;
+      if (!isExpiredHistoryName(name, cutoffMs)) continue;
+      try {
+        await historyDir.removeEntry(name);
+        removed += 1;
+      } catch (err) {
+        console.warn('删除过期快照失败:', name, err && err.message);
+      }
+    }
+  } catch (err) {
+    console.warn('枚举 history 目录失败:', err && err.message);
+  }
+  return removed;
+}
+
 const BOOKMARK_EVENTS = ['onCreated', 'onRemoved', 'onChanged', 'onMoved', 'onImportEnded'];
 BOOKMARK_EVENTS.forEach((eventName) => {
   if (api.bookmarks && api.bookmarks[eventName]) {
@@ -111,17 +240,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.action === 'getStatus') {
     ensureDailyAlarm()
-      .then(() =>
-        callApi(api.storage.local.get.bind(api.storage.local), [
-          'browserTag',
-          'bookmarkCount',
-          'lastBackupTime',
-          'alertNotice',
-          'lastCleanupTime',
-          'lastDeletedHistoryCount',
-          'backupFolder'
-        ])
-      )
+      .then(() => collectStatus())
       .then((status) => sendResponse({ ok: true, status }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
@@ -130,7 +249,7 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'setSettings') {
     const clean = sanitizeBackupFolder(message.backupFolder);
     if (!clean) {
-      sendResponse({ ok: false, error: '目录不合法：可用相对下载目录的子路径（如 备份/书签），或绝对路径（如 D:/MyBackups）；不能含 ..、"."、控制字符或 Windows 非法字符' });
+      sendResponse({ ok: false, error: '子目录不合法：可用 备份/书签 这类相对路径；不能含 ..、"."、控制字符或 Windows 非法字符' });
       return true;
     }
     callApi(api.storage.local.set.bind(api.storage.local), { backupFolder: clean })
@@ -139,11 +258,18 @@ api.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  // 用系统「另存为」对话框挑任意目录，拿到完整绝对路径。
-  // 注意：对话框会夺焦，扩展弹窗通常会关闭；结果写入 storage，重开弹窗即可看到。
-  if (message.action === 'pickAbsoluteFolder') {
-    pickAbsoluteFolder()
-      .then((res) => sendResponse(res))
+  // 弹窗选完目录后，把句柄与展示名同步进来（句柄本身由弹窗写入 IndexedDB）
+  if (message.action === 'setPickedDir') {
+    callApi(api.storage.local.set.bind(api.storage.local), { backupDirName: message.dirName || '' })
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.action === 'clearPickedDir') {
+    idbDel(FS_KEY)
+      .then(() => callApi(api.storage.local.set.bind(api.storage.local), { backupDirName: '' }))
+      .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
@@ -164,47 +290,19 @@ function normalizePath(value) {
   return String(value || '').replace(/\\/g, '/');
 }
 
-function isAbsolutePath(p) {
-  const s = normalizePath(p);
-  return /^[a-zA-Z]:(\/|$)/.test(s) || s.startsWith('/');
-}
-
 function eraseDownloadRecord(id) {
   if (!api.downloads || !api.downloads.erase || typeof id !== 'number') return;
   pendingEraseIds.delete(id);
   callApi(api.downloads.erase.bind(api.downloads), { id }).catch(() => {});
 }
 
-// 归一化相对路径 -> 归一化绝对路径，供 onDeterminingFilename 重写。
-const pendingRewrite = new Map();
-
-// 把「备份目录 + 相对文件名」解析成 { rel, abs }：
-//   rel = downloads.download 的占位路径（永远在下载目录下，浏览器必收）
-//   abs = 真正要写入的完整路径（由 onDeterminingFilename 重写），为 null 表示就写 rel
-function resolveBackupPaths(folder, relName) {
-  const f = normalizePath(folder);
-  if (isAbsolutePath(f)) {
-    return {
-      rel: DEFAULT_BACKUP_FOLDER + '/' + relName,
-      abs: f.replace(/\/+$/, '') + '/' + relName
-    };
-  }
-  return { rel: f.replace(/\/+$/, '') + '/' + relName, abs: null };
-}
-
-// 写入一个备份文件。
+// 写入一个备份文件（downloads 模式）。
 // keepRecord = true ：必须保留浏览器下载记录。history/ 下的快照在 30 天后要靠
 //   downloads.removeFile(id) 才能真正删掉磁盘文件；记录一旦被 erase，
 //   downloads.search 找不到它、removeFile 也无从执行，保留期清理会退化成空操作。
 // keepRecord = false：latest 只被覆盖、从不删除，写完即可擦除记录，避免下载列表堆积。
-async function saveBackupFile(dataUrl, filename, keepRecord = false, absFilename = null) {
-  const relKey = normalizePath(filename);
-  const absKey = absFilename ? normalizePath(absFilename) : null;
-  if (absKey) {
-    if (pendingRewrite.size > 32) pendingRewrite.clear();
-    pendingRewrite.set(relKey, absKey);
-  }
-
+async function saveViaDownloads(text, filename, keepRecord = false) {
+  const dataUrl = toDataUrl(text);
   const downloadId = await callApi(api.downloads.download.bind(api.downloads), {
     url: dataUrl,
     filename,
@@ -217,14 +315,11 @@ async function saveBackupFile(dataUrl, filename, keepRecord = false, absFilename
     return downloadId;
   }
 
-  // 同名旧记录去重：一天内多次备份只留最新一条，
-  // 否则下载记录会随每次书签变动无限增长。
   try {
     const items = await callApi(api.downloads.search.bind(api.downloads), { query: [folderQuerySegment(filename)] });
+    const target = normalizePath(filename);
     for (const item of items || []) {
-      const n = normalizePath(item.filename);
-      const same = n.endsWith(relKey) || (absKey && n.endsWith(absKey));
-      if (item.id !== downloadId && same) {
+      if (item.id !== downloadId && normalizePath(item.filename).endsWith(target)) {
         eraseDownloadRecord(item.id);
       }
     }
@@ -235,28 +330,19 @@ async function saveBackupFile(dataUrl, filename, keepRecord = false, absFilename
   return downloadId;
 }
 
-// 绝对路径写入的关键环节：downloads.download 只收下载目录下的相对路径，
-// 这里把占位相对路径重写成用户配置的完整绝对路径（Chrome 文档允许 suggest
-// fully qualified path 并以此覆盖默认相对路径行为）。
-if (api.downloads && api.downloads.onDeterminingFilename) {
-  api.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    const tentRaw = item && item.filename;
-    const tent = normalizePath(tentRaw);
-    // 未命中重写则原样回填，保留平台原始路径分隔符
-    let target = tentRaw;
-    for (const [rel, abs] of pendingRewrite) {
-      if (tent === rel || tent.endsWith('/' + rel)) {
-        target = abs;
-        pendingRewrite.delete(rel);
-        break;
-      }
-    }
+// 统一写入入口：优先 FS 直写（无弹窗），否则回退 downloads（同样无弹窗）。
+async function saveBackupFile(text, relPath, keepRecord = false) {
+  const dirHandle = await getWritableDirHandle();
+  if (dirHandle) {
     try {
-      suggest({ filename: target, conflictAction: 'overwrite' });
+      await fsWriteFile(dirHandle, relPath, text);
+      return { mode: 'fs', path: relPath };
     } catch (err) {
-      console.warn('onDeterminingFilename 重写失败，回退默认路径:', err && err.message);
+      console.warn('FS 直写失败，回退下载目录:', err && err.message);
     }
-  });
+  }
+  await saveViaDownloads(text, DEFAULT_BACKUP_FOLDER + '/' + relPath, keepRecord);
+  return { mode: 'downloads', path: DEFAULT_BACKUP_FOLDER + '/' + relPath };
 }
 
 // 用顶层 downloads.onChanged 代替 setTimeout 擦除记录：
@@ -271,7 +357,6 @@ if (api.downloads && api.downloads.onChanged) {
       return;
     }
 
-    // 兜底：worker 重启导致 pendingEraseIds 丢失时，按文件名判定
     callApi(api.downloads.search.bind(api.downloads), { id: delta.id })
       .then((items) => {
         const item = items && items[0];
@@ -288,43 +373,24 @@ if (api.downloads && api.downloads.onChanged) {
   });
 }
 
-// 把用户输入的备份目录清洗成安全路径。
-// 支持两种形态：
-//   相对路径：BookmarkBackups、备份/书签（写到下载目录下）
-//   绝对路径：D:/MyBackups、/home/x/bm（直接写到该目录）
-// 非法输入一律返回 null：含 '..'、"."、控制字符、Windows 非法字符、
-// 盘符后无路径、段尾带点或空格、超长。
+// 把用户输入的相对子目录清洗成安全路径。
+// 只接受相对路径（绝对路径改由「选择目录」的 FS 句柄承担，避免 downloads 弹窗）。
 function sanitizeBackupFolder(input) {
   let s = String(input == null ? '' : input).trim();
   if (!s) return null;
   s = s.replace(/\\/g, '/');
   s = s.replace(/\/{2,}/g, '/');
-  if (s.length > 240) return null;
-
-  let isAbs = false;
-  let prefix = '';
-  const winDrive = s.match(/^([a-zA-Z]:)(\/|$)/);
-  if (winDrive) {
-    isAbs = true;
-    prefix = winDrive[1];
-    s = s.slice(winDrive[1].length);
-  } else if (s.startsWith('/')) {
-    isAbs = true;
-    prefix = '';
-  }
-
-  // 非法字符检查（盘符冒号已剥离，此处出现 ':' 即非法）
-  if (/[\x00-\x1f<>:"|?*]/.test(s)) return null;
-
   s = s.replace(/^\/+|\/+$/g, '');
   if (!s) return null;
+  if (s.length > 120) return null;
+  if (/[\x00-\x1f<>:"|?*]/.test(s)) return null;
+  if (/^[a-zA-Z]:/.test(s)) return null;
   const segs = s.split('/');
   for (const seg of segs) {
     if (!seg || seg === '.' || seg === '..') return null;
     if (seg.endsWith('.') || seg.endsWith(' ')) return null;
   }
-  const rel = segs.join('/');
-  return isAbs ? (prefix ? prefix + '/' + rel : '/' + rel) : rel;
+  return segs.join('/');
 }
 
 async function getBackupFolder() {
@@ -336,78 +402,65 @@ async function getBackupFolder() {
   }
 }
 
+async function collectStatus() {
+  const got = await callApi(api.storage.local.get.bind(api.storage.local), [
+    'browserTag',
+    'bookmarkCount',
+    'lastBackupTime',
+    'alertNotice',
+    'lastCleanupTime',
+    'lastDeletedHistoryCount',
+    'backupFolder',
+    'backupDirName'
+  ]);
+  const dirHandle = await getWritableDirHandle();
+  const folder = sanitizeBackupFolder(got.backupFolder) || DEFAULT_BACKUP_FOLDER;
+  return {
+    ...got,
+    backupFolder: folder,
+    backupMode: dirHandle ? 'fs' : 'downloads',
+    backupDirName: dirHandle ? (got.backupDirName || dirHandle.name || '已选目录') : ''
+  };
+}
+
 // downloads.search 的 query 是纯子串匹配，Windows 下落盘路径用反斜杠，
-// 带斜杠的路径匹配不上。取「最后一段」作查询词，对相对/绝对路径都成立
-//（BookmarkBackups、备份/书签、D:/MyBackups 分别取到 BookmarkBackups、书签、MyBackups）。
+// 带斜杠的相对路径匹配不上。故只取首段作为查询词，精确匹配交给 endsWith。
 function folderQuerySegment(folder) {
   const s = normalizePath(folder || DEFAULT_BACKUP_FOLDER).replace(/\/+$/, '');
   const segs = s.split('/').filter(Boolean);
-  return segs[segs.length - 1] || DEFAULT_BACKUP_FOLDER;
+  return segs[0] || DEFAULT_BACKUP_FOLDER;
 }
 
-function isExpiredHistoryItem(item, cutoffMs, folders) {
-  const list = Array.isArray(folders) ? folders : [folders || DEFAULT_BACKUP_FOLDER];
+function isExpiredHistoryItem(item, cutoffMs, folder = DEFAULT_BACKUP_FOLDER) {
   const filename = normalizePath(item.filename);
-  const hit = list.some((f) => filename.includes(normalizePath(f).replace(/\/+$/, '') + '/history/'));
-  if (!hit) {
+  if (!filename.includes(normalizePath(folder).replace(/\/+$/, '') + '/history/')) {
     return false;
   }
 
-  // 只在文件名本体上取日期/时间戳：下载目录名里若含 2020-01-01 这类片段，
-  // 匹配整条路径会取错日期，导致当天快照被误判为过期而删除。
   const base = filename.slice(filename.lastIndexOf('/') + 1);
-  const dateMatch = base.match(/(\d{4}-\d{2}-\d{2})/);
-  if (dateMatch) {
-    const fileDateMs = new Date(`${dateMatch[1]}T00:00:00`).getTime();
-    if (!Number.isNaN(fileDateMs)) {
-      return fileDateMs < cutoffMs;
-    }
-  }
-
-  const stampMatch = base.match(/_alert_(\d{10,})\.html$/);
-  if (stampMatch) {
-    const stampMs = Number(stampMatch[1]);
-    if (!Number.isNaN(stampMs)) {
-      return stampMs < cutoffMs;
-    }
-  }
+  if (isExpiredHistoryName(base, cutoffMs)) return true;
+  if (/(\d{4}-\d{2}-\d{2})/.test(base) || /_alert_(\d{10,})\.html$/.test(base)) return false;
 
   const startTimeMs = item.startTime ? new Date(item.startTime).getTime() : NaN;
   return !Number.isNaN(startTimeMs) && startTimeMs < cutoffMs;
 }
 
-async function cleanupExpiredHistory(retentionMs = RETENTION_MS, folder = DEFAULT_BACKUP_FOLDER) {
-  if (!api.downloads || !api.downloads.search) {
+async function downloadsCleanupExpired(retentionMs, folder) {
+  if (!api.downloads || !api.downloads.search) return 0;
+
+  const cutoffMs = Date.now() - retentionMs;
+  let items = [];
+  try {
+    items = await callApi(api.downloads.search.bind(api.downloads), {
+      query: [folderQuerySegment(folder)]
+    });
+  } catch (_) {
     return 0;
   }
 
-  // 绝对路径模式下，重写失败的文件会落在默认目录，故两处都扫
-  const roots = [folder];
-  if (isAbsolutePath(folder)) roots.push(DEFAULT_BACKUP_FOLDER);
-
-  const cutoffMs = Date.now() - retentionMs;
-  const seen = new Set();
-  const items = [];
-  for (const root of roots) {
-    let found = [];
-    try {
-      found = await callApi(api.downloads.search.bind(api.downloads), {
-        query: [folderQuerySegment(root)]
-      });
-    } catch (_) {}
-    for (const it of found || []) {
-      if (!seen.has(it.id)) {
-        seen.add(it.id);
-        items.push(it);
-      }
-    }
-  }
-
   let removedCount = 0;
-  for (const item of items) {
-    if (!isExpiredHistoryItem(item, cutoffMs, roots)) {
-      continue;
-    }
+  for (const item of items || []) {
+    if (!isExpiredHistoryItem(item, cutoffMs, folder)) continue;
 
     if (item.exists && api.downloads.removeFile) {
       try {
@@ -424,8 +477,17 @@ async function cleanupExpiredHistory(retentionMs = RETENTION_MS, folder = DEFAUL
       } catch (_) {}
     }
   }
-
   return removedCount;
+}
+
+async function cleanupExpiredHistory(retentionMs = RETENTION_MS, folder = DEFAULT_BACKUP_FOLDER) {
+  let removed = 0;
+  const dirHandle = await getWritableDirHandle();
+  if (dirHandle) {
+    removed += await fsCleanupExpired(dirHandle, retentionMs);
+  }
+  removed += await downloadsCleanupExpired(retentionMs, folder);
+  return removed;
 }
 
 // 独立每日维护：即使没有修改书签，也会按天清理超过 30 天的旧快照
@@ -452,12 +514,11 @@ async function performBackup(triggerSource = 'auto') {
 
   const prevCount = typeof prevState.bookmarkCount === 'number' ? prevState.bookmarkCount : currentCount;
   const htmlContent = buildNetscapeHTML(tree);
-  const dataUrl = toDataUrl(htmlContent);
 
   const today = formatLocalDate(new Date());
   const folder = await getBackupFolder();
-  const latest = resolveBackupPaths(folder, `bookmarks_${browserTag}_latest.html`);
-  const daily = resolveBackupPaths(folder, `history/bookmarks_${browserTag}_${today}.html`);
+  const latestRel = `bookmarks_${browserTag}_latest.html`;
+  const dailyRel = `history/bookmarks_${browserTag}_${today}.html`;
 
   const droppedCount = prevCount - currentCount;
   const dropRatio = prevCount > 0 ? droppedCount / prevCount : 0;
@@ -465,20 +526,21 @@ async function performBackup(triggerSource = 'auto') {
 
   if (triggerSource !== 'manual' && prevCount > 0 && droppedCount > 15 && dropRatio > 0.2) {
     const stamp = Date.now();
-    const alert = resolveBackupPaths(folder, `history/bookmarks_${browserTag}_alert_${stamp}.html`);
-    await saveBackupFile(dataUrl, alert.rel, true, alert.abs);
+    const alertRel = `history/bookmarks_${browserTag}_alert_${stamp}.html`;
+    await saveBackupFile(htmlContent, alertRel, true);
     alertNotice = `检测到书签从 ${prevCount} 降至 ${currentCount}，已生成隔离快照（${today}）`;
   } else if (currentCount > prevCount) {
     alertNotice = '';
   }
 
-  await saveBackupFile(dataUrl, latest.rel, false, latest.abs);
-  await saveBackupFile(dataUrl, daily.rel, true, daily.abs);
+  const latestResult = await saveBackupFile(htmlContent, latestRel, false);
+  await saveBackupFile(htmlContent, dailyRel, true);
 
   const deletedHistoryCount = await cleanupExpiredHistory(RETENTION_MS, folder);
   const nowStr = new Date().toLocaleString();
   const lastCleanupTime = deletedHistoryCount > 0 ? nowStr : (prevState.lastCleanupTime || nowStr);
 
+  const dirHandle = await getWritableDirHandle();
   const nextStatus = {
     lastBackupTime: nowStr,
     bookmarkCount: currentCount,
@@ -487,51 +549,13 @@ async function performBackup(triggerSource = 'auto') {
     alertNotice,
     lastCleanupTime,
     lastDeletedHistoryCount: deletedHistoryCount,
-    backupFolder: folder
+    backupFolder: folder,
+    backupMode: latestResult.mode,
+    lastBackupPath: latestResult.path
   };
 
   await callApi(api.storage.local.set.bind(api.storage.local), nextStatus);
   return nextStatus;
-}
-
-// 用系统「另存为」对话框挑一个目录，读回完整绝对路径后作为备份目录。
-// 之所以用 saveAs 探测而不是 showDirectoryPicker：后者只暴露目录名，
-// 浏览器刻意不给扩展绝对路径，无法满足「写到任意目录」的需求。
-async function pickAbsoluteFolder() {
-  const probeRel = DEFAULT_BACKUP_FOLDER + '/__pick_dir_probe.html';
-  const id = await callApi(api.downloads.download.bind(api.downloads), {
-    url: toDataUrl('<!doctype html><meta charset="utf-8"><title>选择备份目录</title><p>这是目录探测文件，可安全删除。</p>'),
-    filename: probeRel,
-    conflictAction: 'overwrite',
-    saveAs: true
-  });
-  if (typeof id !== 'number') {
-    return { ok: false, error: '未能打开目录选择对话框' };
-  }
-
-  const deadline = Date.now() + 120000;
-  let item = null;
-  while (Date.now() < deadline) {
-    const list = await callApi(api.downloads.search.bind(api.downloads), { id });
-    item = list && list[0];
-    if (item && (item.state === 'complete' || item.state === 'interrupted')) break;
-    await new Promise((r) => setTimeout(r, 300));
-  }
-
-  try { await callApi(api.downloads.removeFile.bind(api.downloads), id); } catch (_) {}
-  try { await callApi(api.downloads.erase.bind(api.downloads), { id }); } catch (_) {}
-
-  if (!item || item.state !== 'complete' || !item.filename) {
-    return { ok: false, error: '未完成目录选择（已取消或超时）' };
-  }
-
-  const abs = normalizePath(item.filename);
-  const dir = abs.slice(0, abs.lastIndexOf('/'));
-  const clean = sanitizeBackupFolder(dir);
-  if (!clean) return { ok: false, error: '所选目录不合法' };
-
-  await callApi(api.storage.local.set.bind(api.storage.local), { backupFolder: clean });
-  return { ok: true, backupFolder: clean };
 }
 
 function toDataUrl(text) {
